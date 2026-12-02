@@ -1,5 +1,5 @@
 import * as http from 'http';
-import { AddressInfo } from 'net';
+import { AddressInfo, createServer, Server, Socket } from 'net';
 import {
   assertDeliverableWebhookUrl,
   isBlockedAddress,
@@ -31,13 +31,16 @@ describe('webhook-url-guard : adresses refusées', () => {
     '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:169.254.169.254', '::ffff:10.0.0.1', // IPv4 mappées
     '::127.0.0.1', // IPv4-compatible
     '64:ff9b::a00:1', // NAT64 vers 10.0.0.1
+    '2002:7f00:1::1', '2002:a9fe:a9fe::1', // 6to4 vers 127.0.0.1 et 169.254.169.254
+    '2001:0:7f00:1::1', '2001::1', // Teredo
+    '5f00::1', // SRv6
     'pas-une-ip',
   ])('%s est refusée', (ip) => {
     expect(isBlockedAddress(ip, LIVE)).toBe(true);
     expect(isBlockedAddress(ip, TEST)).toBe(true);
   });
 
-  it.each(['8.8.8.8', '93.184.215.14', '100.63.255.255', '100.128.0.0', '172.32.0.1', '2606:4700:4700::1111', '2a00:1450:4007::64'])(
+  it.each(['8.8.8.8', '93.184.215.14', '100.63.255.255', '100.128.0.0', '172.32.0.1', '2001:4860:4860::8888', '2606:4700:4700::1111', '2a00:1450:4007::64'])(
     '%s (publique) est acceptée',
     (ip) => expect(isBlockedAddress(ip, LIVE)).toBe(false),
   );
@@ -174,5 +177,79 @@ describe('webhook-url-guard : postWebhook (connexion épinglée, sans redirectio
   it('refuse http en live avant toute connexion', async () => {
     await expect(post(`http://127.0.0.1:${port}/hook`, { ...TEST_LOCAL, livemode: true })).rejects.toThrow('https');
     expect(hits).toHaveLength(0);
+  });
+});
+
+describe('webhook-url-guard : postWebhook se règle toujours (serveur TCP réel)', () => {
+  let server: Server | undefined;
+  let sockets: Socket[] = [];
+
+  afterEach(async () => {
+    sockets.forEach((s) => s.destroy());
+    sockets = [];
+    await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
+    server = undefined;
+  });
+
+  /** Résultat du POST, ou « en attente » si la promesse n'est pas réglée après 4 s. */
+  async function outcome(onRequest: (socket: Socket) => void, timeoutMs = 1000): Promise<any> {
+    server = createServer((socket) => {
+      sockets.push(socket);
+      socket.on('error', () => undefined);
+      socket.once('data', () => onRequest(socket));
+    });
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    let guard: NodeJS.Timeout | undefined;
+    const pending = new Promise((resolve) => (guard = setTimeout(() => resolve('en attente'), 4000)));
+    const sent = postWebhook(`http://127.0.0.1:${port}/`, { ...TEST_LOCAL, headers: {}, body: '{}', timeoutMs }).catch((e) => e);
+    const result = await Promise.race([sent, pending]);
+    clearTimeout(guard);
+    return result;
+  }
+
+  it('101 Switching Protocols : rejet immédiat, socket détruit', async () => {
+    let closed: Promise<void> | undefined;
+    const res = await outcome((s) => {
+      closed = new Promise((resolve) => s.once('close', () => resolve()));
+      s.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n');
+    }, 3000);
+    expect(res).toBeInstanceOf(Error);
+    expect(res.message).toBe('changement de protocole refusé');
+    await closed; // sans destruction du socket, le test expirerait ici
+  });
+
+  it('serveur muet : délai dépassé', async () => {
+    expect(await outcome(() => undefined)).toMatchObject({ name: expect.stringMatching(/AbortError|TimeoutError/) });
+  });
+
+  it('corps infini : délai dépassé', async () => {
+    const res = await outcome((s) => {
+      s.write('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n');
+      const timer = setInterval(() => s.write('4\r\nabcd\r\n'), 5);
+      s.once('close', () => clearInterval(timer));
+    });
+    expect(res).toMatchObject({ name: expect.stringMatching(/AbortError|TimeoutError/) });
+  });
+
+  it('corps coupé avant Content-Length : rejet', async () => {
+    const res = await outcome((s) => s.end('HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc'));
+    expect(res).toMatchObject({ code: 'ECONNRESET' });
+  });
+
+  it('connexion fermée sans réponse : rejet', async () => {
+    expect(await outcome((s) => s.destroy())).toMatchObject({ code: 'ECONNRESET' });
+  });
+
+  it.each(['Content-Length: 2\r\n', 'Connection: close\r\n', 'Content-Length: 2\r\nConnection: close\r\n'])(
+    'réponse normale livrée entière (%j)',
+    async (headers) => {
+      const res = await outcome((s) => s.end(`HTTP/1.1 200 OK\r\n${headers}\r\nok`));
+      expect(res).toEqual({ status: 200, body: 'ok' });
+    },
+  );
+
+  it('réponse sans corps : statut livré', async () => {
+    expect(await outcome((s) => s.end('HTTP/1.1 204 No Content\r\n\r\n'))).toEqual({ status: 204, body: '' });
   });
 });

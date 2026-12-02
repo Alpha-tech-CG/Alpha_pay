@@ -53,7 +53,7 @@ for (const [net, prefix] of [
   BLOCKED_V4.addSubnet(net, prefix, 'ipv4');
 }
 // IPv6 non publiques. Les formes qui embarquent une IPv4 (mappée, compatible,
-// NAT64) sont refusées en bloc : elles peuvent désigner une IPv4 interne.
+// NAT64, 6to4, Teredo) sont refusées en bloc : elles peuvent désigner une IPv4 interne.
 for (const [net, prefix] of [
   ['::', 96], // non spécifiée, bouclage ::1, IPv4-compatible (obsolète)
   ['::ffff:0:0', 96], // IPv4 mappée
@@ -61,7 +61,10 @@ for (const [net, prefix] of [
   ['64:ff9b::', 96], // NAT64
   ['64:ff9b:1::', 48], // NAT64 local
   ['100::', 64], // discard
+  ['2001::', 32], // Teredo (embarque une IPv4)
   ['2001:db8::', 32], // documentation
+  ['2002::', 16], // 6to4 (embarque une IPv4)
+  ['5f00::', 16], // SRv6 (non routable globalement)
   ['fc00::', 7], // ULA
   ['fe80::', 10], // link-local
   ['fec0::', 10], // site-local (obsolète)
@@ -210,6 +213,7 @@ export async function postWebhook(rawUrl: string, opts: WebhookPostOptions): Pro
   const maxBytes = opts.maxResponseBytes ?? 4096;
 
   return new Promise<WebhookPostResult>((resolve, reject) => {
+    let responded = false;
     const req = client.request(
       url,
       {
@@ -220,6 +224,7 @@ export async function postWebhook(rawUrl: string, opts: WebhookPostOptions): Pro
         signal: AbortSignal.timeout(opts.timeoutMs),
       },
       (res) => {
+        responded = true;
         const chunks: Buffer[] = [];
         let size = 0;
         res.on('data', (chunk: Buffer) => {
@@ -231,9 +236,22 @@ export async function postWebhook(rawUrl: string, opts: WebhookPostOptions): Pro
           resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).subarray(0, maxBytes).toString('utf8') }),
         );
         res.on('error', reject);
+        // Filet : `close` suit toujours `end` ou `error` (sans effet si déjà réglée).
+        res.on('close', () => reject(new Error('réponse interrompue')));
       },
     );
     req.on('error', reject);
+    // 101 Switching Protocols : ni réponse ni `error`, et le délai ne s'applique
+    // plus au socket détaché. Aucun changement de protocole n'est accepté.
+    req.on('upgrade', (_res, socket) => {
+      socket.destroy();
+      reject(new Error('changement de protocole refusé'));
+    });
+    // Filet tant qu'il n'y a pas de réponse ; ensuite c'est celui de `res`, car
+    // la requête peut émettre `close` avant que la réponse n'émette `end`.
+    req.on('close', () => {
+      if (!responded) reject(new Error('connexion fermée sans réponse'));
+    });
     req.end(opts.body);
   });
 }
